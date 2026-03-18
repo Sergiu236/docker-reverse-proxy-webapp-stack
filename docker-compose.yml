@@ -1,0 +1,216 @@
+# ─────────────────────────────────────────
+#  Shared Networks
+# ─────────────────────────────────────────
+networks:
+  frontend:
+  backend:
+  db_net:
+  mail_net:
+
+# ─────────────────────────────────────────
+#  Named Volumes
+# ─────────────────────────────────────────
+volumes:
+  db_master_data:
+  db_slave_data:
+  redis_data:
+  nginx_logs:
+  goaccess_data:
+
+# ─────────────────────────────────────────
+#  Services
+# ─────────────────────────────────────────
+services:
+
+  # ── Reverse Proxy / Load Balancer ──────
+  nginx:
+    image: nginx:1.25-alpine
+    container_name: nginx
+    ports:
+      - "8080:8080"
+      - "8443:8443"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+      - nginx_logs:/var/log/nginx
+      - goaccess_data:/var/www/logs:ro
+    networks:
+      - frontend
+      - backend
+    depends_on:
+      - webapp
+      - phpmyadmin
+      - mailhog
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # ── PHP Web Application (2 replicas) ───
+  webapp:
+    build:
+      context: ./webapp
+      dockerfile: Dockerfile
+    environment:
+      DB_WRITE_HOST: db-master
+      DB_READ_HOST:  db-slave
+      DB_PORT:       "3306"
+      DB_NAME:       appdb
+      DB_USER:       appuser
+      DB_PASS:       apppassword
+      REDIS_HOST:    redis
+      REDIS_PORT:    "6379"
+      MAIL_HOST:     mailhog
+      MAIL_PORT:     "1025"
+      MAIL_FROM:     noreply@webapp.local
+      MAIL_FROM_NAME: WebApp
+      APP_URL:       https://webapp.local:8443
+    networks:
+      - backend
+      - db_net
+      - mail_net
+    depends_on:
+      db-master:
+        condition: service_healthy
+      db-slave:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    deploy:
+      replicas: 2
+      restart_policy:
+        condition: on-failure
+    restart: unless-stopped
+
+  # ── Redis (shared session store) ───────
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    volumes:
+      - redis_data:/data
+    networks:
+      - backend
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+
+  # ── MySQL Master ────────────────────────
+  db-master:
+    image: mysql:8.0
+    container_name: db-master
+    # Pass replication config via command flags — bypasses the ignored
+    # world-writable .cnf files that occur on Windows/WSL2 bind mounts.
+    command: >
+      --server-id=1
+      --log-bin=/var/lib/mysql/mysql-bin.log
+      --binlog-format=ROW
+      --binlog-do-db=appdb
+      --expire-logs-days=7
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpassword
+      MYSQL_DATABASE:      appdb
+      MYSQL_USER:          appuser
+      MYSQL_PASSWORD:      apppassword
+    volumes:
+      - db_master_data:/var/lib/mysql
+      - ./db/master/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - db_net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-prootpassword"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ── MySQL Slave ─────────────────────────
+  db-slave:
+    image: mysql:8.0
+    container_name: db-slave
+    command: >
+      --server-id=2
+      --relay-log=/var/lib/mysql/mysql-relay-bin.log
+      --log-bin=/var/lib/mysql/mysql-bin.log
+      --read-only=1
+      --slave-skip-errors=1062,1396
+    environment:
+      MYSQL_ROOT_PASSWORD:  rootpassword
+      MYSQL_USER:           appuser
+      MYSQL_PASSWORD:       apppassword
+      MYSQL_MASTER_HOST:    db-master
+      REPL_USER:            replicator
+      REPL_PASS:            replicatorpassword
+    volumes:
+      - db_slave_data:/var/lib/mysql
+      # 01- runs first (schema), 02- sets up replication after
+      - ./db/slave/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./db/slave/configure-slave.sh:/docker-entrypoint-initdb.d/02-configure-slave.sh:ro
+    networks:
+      - db_net
+    depends_on:
+      db-master:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-prootpassword"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ── phpMyAdmin ──────────────────────────
+  phpmyadmin:
+    image: phpmyadmin:5.2
+    container_name: phpmyadmin
+    environment:
+      PMA_HOST:            db-master
+      PMA_PORT:            "3306"
+      PMA_ARBITRARY:       "0"
+      UPLOAD_LIMIT:        64M
+    volumes:
+      - ./phpmyadmin/config.user.inc.php:/etc/phpmyadmin/config.user.inc.php:ro
+    networks:
+      - backend
+      - db_net
+    depends_on:
+      db-master:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── MailHog (SMTP + Web UI) ─────────────
+  mailhog:
+    image: mailhog/mailhog:latest
+    container_name: mailhog
+    networks:
+      - backend
+      - mail_net
+    restart: unless-stopped
+    # Ports exposed only internally; access via nginx /mailhog/
+    # Uncomment below to access directly during dev:
+    # ports:
+    #   - "8025:8025"
+    #   - "1025:1025"
+
+  # ── GoAccess Log Analyzer ───────────────
+  goaccess:
+    image: allinurl/goaccess:latest
+    container_name: goaccess
+    command: >
+      /var/log/nginx/access.log
+      --config-file=/etc/goaccess/goaccess.conf
+      --output=/var/www/logs/report.html
+      --real-time-html
+      --ws-url=wss://webapp.local:7890
+      --port=7890
+    volumes:
+      - nginx_logs:/var/log/nginx:ro
+      - goaccess_data:/var/www/logs
+      - ./logging/goaccess.conf:/etc/goaccess/goaccess.conf:ro
+      - goaccess_data:/var/lib/goaccess
+    networks:
+      - backend
+    ports:
+      - "7890:7890"
+    depends_on:
+      - nginx
+    restart: unless-stopped
